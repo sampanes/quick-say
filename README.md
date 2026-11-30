@@ -26,7 +26,8 @@ macOS gets plain PyPI).
 ```bash
 say "hello there"                 # returns at once; a new say interrupts the old
 claude -p "explain X" | say       # or any command's output
-say -f notes.md                   # a file; Markdown is cleaned before speaking
+say -f notes.md                   # a file: Markdown, HTML or plain text
+say --print -f page.html          # show what would be spoken, without speaking
 say -w "..."                      # block until the audio finishes
 shh                               # stop it (= say --stop)
 say --pause                       # pause; run again to resume
@@ -44,6 +45,13 @@ Markdown cleanup: fenced code blocks become "Code block, N lines, skipped", inli
 code keeps its words, bold/italic/header markers go, table rows read as comma lists,
 URLs read as "a link".
 
+HTML (a `.html`/`.htm` file, or piped text that starts with `<!doctype html` or `<html`)
+is read the way the page shows: each heading, paragraph and list item as its own line,
+tables as comma lists, `<pre>` blocks summarized like Markdown code. Scripts, styles, the
+`<title>`, `<nav>`, buttons and form fields, and anything `hidden` or `aria-hidden` are
+skipped. A page that builds its text with JavaScript reads little or nothing, since there
+is no browser to run it. `--raw` speaks a file exactly as written, tags and all.
+
 ## The popup: controls and RSVP
 
 While anything is spoken, a small always-on-top popup shows near the bottom of the screen:
@@ -60,6 +68,16 @@ While anything is spoken, a small always-on-top popup shows near the bottom of t
   are kept in `.run/popup.json`; a spot on a monitor that is no longer attached is ignored.
 - It never takes keyboard focus and has no taskbar button. It hides 1.5 s after the reading ends.
 
+**Tables.** Speech flattens a table into comma lists, and by the third row the columns
+are gone. So while a Markdown or HTML table is read, the table itself fades in just above
+the popup (below it, if there is no room above): the header pinned, the row being read
+lit, and a soft highlight gliding to the cell the voice is in. It is a map to glance at,
+not a second thing to follow: the RSVP word stays the focus. Long tables scroll to keep
+the current row in view, long cells wrap to two lines and then trail off, and very wide
+tables cap at about 1000 px. It fades out a moment after the table's last word, and comes
+back if back takes you into the table again. Click it to pause, drag it to move the popup.
+`SAY_TABLES=0` turns it off.
+
 It runs inside the server, not the terminal that asked, so it outlives that terminal.
 `--no-popup` skips it for one reading; `SAY_POPUP=0` turns it off.
 
@@ -69,7 +87,8 @@ The first `say` starts a warm server in the background (`say.py --serve`, its ow
 console and process group, log in `.run/server.log`) that loads the model onto the GPU
 once. That costs about 30 s, mostly importing torch and kokoro. Every later `say` connects
 to it on `127.0.0.1:47337` and audio starts within about a second. The whole text is
-synthesized ahead of playback, about 25x realtime, so back and skip can land anywhere.
+synthesized ahead of playback, about 25x realtime, so back and skip can land anywhere; it
+is held as 16-bit audio, about 3 MB a minute (a 100-minute page holds about 290 MB).
 
 The server exits by itself after an idle hour (`SAY_IDLE_MIN`; a paused reading counts as
 busy). A cold start right after another one takes about 8 s; after hours away it takes
@@ -91,6 +110,7 @@ they hold however say is launched. The environment wins over the file.
 | `SAY_RATE` | `1.0` | default speed multiplier |
 | `SAY_IDLE_MIN` | `60` | the server exits after this many idle minutes |
 | `SAY_POPUP` | `1` | `0` = no control popup |
+| `SAY_TABLES` | `1` | `0` = no table panel while a table is read |
 | `SAY_PORT` | `47337` | where the server listens on 127.0.0.1 |
 | `SAY_BROKER` | empty | a local URL that starts the server for you (below) |
 | `SAY_ORCA` | Orca's install spot, else `PATH` | the orca CLI, for `say-last` |

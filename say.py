@@ -9,7 +9,8 @@ from the environment or from say.conf beside this file (see say.conf.example).
 
     say.py words...           speak, return at once (a new say interrupts the old)
     cmd | say.py              speak stdin; Markdown is cleaned first
-    say.py -f FILE            speak a file
+    say.py -f FILE            speak a file: Markdown, HTML (read as the page shows) or text
+    say.py --print -f FILE    show what would be spoken, without speaking
     say.py -w ...             block until the audio ends
     say.py -o out.wav ...     render to a WAV instead of playing
     say.py --stop             silence (what the shh alias calls)
@@ -21,10 +22,12 @@ from the environment or from say.conf beside this file (see say.conf.example).
 
 While it speaks, the server shows an always-on-top popup: back a sentence, pause,
 skip a sentence, stop, and an RSVP display that flashes each word as it is spoken.
+While a table is read, the table itself shows above it, the current cell highlighted.
 """
 import argparse
 import bisect
 import json
+import math
 import os
 import queue
 import re
@@ -70,6 +73,8 @@ IDLE_MIN = float(os.environ.get("SAY_IDLE_MIN", "60"))
 BROKER = os.environ.get("SAY_BROKER", "")
 # SAY_POPUP=0 runs the server without the control popup.
 POPUP = os.environ.get("SAY_POPUP", "1") != "0"
+# SAY_TABLES=0: no table panel above the popup while a table is read.
+TABLES = os.environ.get("SAY_TABLES", "1") != "0"
 SR = 24000
 REPO = "hexgrad/Kokoro-82M"
 DEFAULT_VOICE = "af_heart"
@@ -93,10 +98,13 @@ VOICES = {
 
 # ---------- text ----------
 
-def clean_markdown(text: str) -> str:
+def clean_markdown(text: str, tables=None) -> str:
+    """Markdown -> speakable text. Pass a list as `tables` to also get each table's grid
+    (see _tables), which the popup shows while that table is read."""
     def fence(m):
         n = m.group(1).count("\n")
         return f"\nCode block, {n} lines, skipped.\n"
+    text = text.replace("\r\n", "\n").replace("\r", "\n")   # Windows line ends would hide every table
     text = re.sub(r"```[^\n]*\n(.*?)```", fence, text, flags=re.S)
     text = re.sub(r"`([^`\n]+)`", r"\1", text)                              # inline code keeps its words
     text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.M)               # headers
@@ -104,15 +112,164 @@ def clean_markdown(text: str) -> str:
     text = re.sub(r"(?<!\w)[*_]([^*_\n]+)[*_](?!\w)", r"\1", text)           # italic
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)                     # links keep their label
     text = re.sub(r"https?://\S+", "a link", text)
-    text = re.sub(r"^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(\|[ \t]*:?-{2,}:?[ \t]*)*\|?[ \t]*$", "", text, flags=re.M)  # table rules
-    text = re.sub(r"^[ \t]*\|(.+)\|[ \t]*$",
-                  lambda m: ", ".join(c.strip() for c in m.group(1).split("|") if c.strip()) + ".",
-                  text, flags=re.M)                                           # table rows
     text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.M)                    # bullets
     text = re.sub(r"^\s*\d+[.)]\s+", "", text, flags=re.M)                  # numbered lists
+    text = _tables(text, tables)                                             # last change to a row's words
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+_TABLE_RULE = re.compile(r"[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(\|[ \t]*:?-{2,}:?[ \t]*)*\|?[ \t]*")
+_TABLE_ROW = re.compile(r"[ \t]*\|(.+)\|[ \t]*")
+
+
+def row_speech(cells):
+    """How a table row is read: its non-empty cells as one comma list."""
+    return ", ".join(c for c in cells if c) + "."
+
+
+def _tables(text, tables=None):
+    """Table rows become comma lists and rule lines go. With a list, every table of two or
+    more rows is added to it as {"rows": [[cell, ...], ...], "head": 1 if row 0 is a header}.
+    Empty cells stay in the grid (columns line up) but are not read."""
+    out, rows, head = [], [], 0
+
+    def close():
+        nonlocal rows, head
+        if tables is not None and len(rows) >= 2:
+            tables.append({"rows": rows, "head": head})
+        rows, head = [], 0
+
+    for line in text.split("\n"):
+        if _TABLE_RULE.fullmatch(line):
+            head = 1 if len(rows) == 1 else head
+            continue
+        m = _TABLE_ROW.fullmatch(line)
+        if m:
+            cells = [" ".join(c.split()) for c in m.group(1).split("|")]
+            rows.append(cells)
+            out.append(row_speech(cells))
+            continue
+        close()
+        out.append(line)
+    close()
+    return "\n".join(out)
+
+
+class _HTMLText:
+    """Readable text from an HTML page, in the shape clean_markdown already speaks well:
+    every block (heading, paragraph, list item) on its own line, <pre> as a fenced block
+    ("Code block, N lines, skipped") and table rows as `| a | b |` (read as comma lists).
+    Scripts, styles, the title, navigation, form controls and anything hidden are dropped."""
+
+    SKIP = {"script", "style", "noscript", "template", "svg", "title", "nav", "button", "select", "textarea"}
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+    BLOCK = {"address", "article", "aside", "blockquote", "body", "br", "caption", "dd", "details", "dl", "dt",
+             "div", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+             "hr", "li", "main", "ol", "p", "section", "summary", "table", "ul"}
+    GAP = {"span", "label", "mark", "small", "sup", "sub", "time", "kbd"}  # edges get a space between letters
+
+    def __init__(self):
+        import html.parser
+        self.lines, self.cur = [], []
+        self.skip_tag, self.skip_depth = None, 0
+        self.gap = False              # just crossed a GAP element's edge
+        self.pre = None               # text pieces while inside <pre>
+        self.row = self.cell = None   # table row cells / current cell's text pieces
+        self.row_head, self.trows = False, 0  # this row is all <th> / rows so far in this table
+        parser = html.parser.HTMLParser(convert_charrefs=True)
+        parser.handle_starttag = self.start
+        parser.handle_endtag = self.end
+        parser.handle_data = self.data
+        self.parser = parser
+
+    def text(self, page):
+        self.parser.feed(page)
+        self.parser.close()
+        self.flush()
+        return "\n".join(self.lines)
+
+    def flush(self):
+        line = " ".join("".join(self.cur).split())
+        if line:
+            self.lines.append(line)
+        self.cur = []
+
+    def start(self, tag, attrs):
+        if self.skip_tag:
+            self.skip_depth += tag == self.skip_tag
+            return
+        a = dict(attrs)
+        self.gap = self.gap or tag in self.GAP
+        if tag not in self.VOID and (tag in self.SKIP or "hidden" in a or a.get("aria-hidden") == "true"):
+            self.skip_tag, self.skip_depth = tag, 1
+        elif tag == "pre":
+            self.flush()
+            self.pre = []
+        elif tag == "tr":
+            self.flush()
+            self.row, self.row_head = [], True
+        elif tag in ("td", "th") and self.row is not None:
+            self.cell = []
+            self.row_head = self.row_head and tag == "th"
+        elif tag in self.BLOCK:
+            if tag == "table":
+                self.trows = 0
+            if self.cell is not None:
+                self.cell.append(" ")
+            elif self.pre is None:
+                self.flush()
+
+    def end(self, tag):
+        if self.skip_tag:
+            if tag == self.skip_tag:
+                self.skip_depth -= 1
+                if not self.skip_depth:
+                    self.skip_tag = None
+            return
+        self.gap = self.gap or tag in self.GAP
+        if tag == "pre" and self.pre is not None:
+            self.lines.append("```\n" + "".join(self.pre).strip("\n") + "\n```")
+            self.pre = None
+        elif tag in ("td", "th") and self.cell is not None:
+            self.row.append(" ".join("".join(self.cell).split()))
+            self.cell = None
+        elif tag == "tr" and self.row is not None:
+            if any(self.row):
+                self.lines.append("| " + " | ".join(c.replace("|", "/") for c in self.row) + " |")
+                if self.row_head and self.trows == 0:
+                    self.lines.append("|---|")  # an all-<th> first row is the header, as in Markdown
+                self.trows += 1
+            self.row = None
+        elif tag == "table" and self.cell is None:
+            self.flush()
+            self.lines.append("")  # ends the table, even when another follows at once
+        elif tag in self.BLOCK and self.cell is None and self.pre is None:
+            self.flush()
+
+    def data(self, d):
+        if self.skip_tag:
+            return
+        if self.pre is not None:
+            self.pre.append(d)
+            return
+        buf = self.cell if self.cell is not None else self.cur
+        if self.gap and buf and buf[-1][-1:].isalnum() and d[:1].isalnum():
+            d = " " + d  # a badge or superscript the page separates with CSS: "solved Fast", "x 2"
+        self.gap = False
+        buf.append(d)
+
+
+def looks_like_html(text, name=""):
+    if name.lower().endswith((".html", ".htm", ".xhtml")):
+        return True
+    head = text.lstrip("﻿ \t\r\n")[:100].lower()
+    return head.startswith(("<!doctype html", "<html"))
+
+
+def html_to_text(page):
+    return _HTMLText().text(page)
 
 
 def read_input(args) -> str:
@@ -164,8 +321,12 @@ def timed_words(tokens, offset):
 
 
 class Job:
-    def __init__(self, text, voice, rate, out=None, popup=True):
+    def __init__(self, text, voice, rate, out=None, popup=True, tables=None):
         self.text, self.voice, self.rate, self.out, self.popup = text, voice, rate, out, popup
+        self.tables = tables or []           # grids from clean_markdown, shown while their rows are read
+        self.row_at = self._locate_rows()    # Kokoro text_index -> (table, row)
+        self.cells = []                      # per word: (table, row, column), or None outside a table
+        self.row_cursor = (None, 0)          # (text_index, character) while one row's words are matched
         self.lang = "b" if voice.startswith("b") else "a"
         self.cancel = threading.Event()
         self.done = threading.Event()
@@ -185,11 +346,53 @@ class Job:
         self.paused = False
         self.seek_to = None
 
-    def add(self, audio, tokens):
+    def _locate_rows(self):
+        """Find each table row's line in the text, split exactly as Kokoro splits it."""
+        lines = [" ".join(s.split()) for s in re.split(r"\n+", self.text.strip())]
+        at, i = {}, 0
+        for t, table in enumerate(self.tables):
+            for r, cells in enumerate(table.get("rows", [])):
+                want = " ".join(row_speech(cells).split())
+                j = next((j for j in range(i, len(lines)) if lines[j] == want), None)
+                if j is not None:
+                    at[j], i = (t, r), j + 1
+        return at
+
+    def _cells_of(self, words, line):
+        """Which column each word of a table row is in: the row is spoken as its cells joined
+        by ", ", so each word is found in that line, left to right, and its place names the cell."""
+        if line not in self.row_at:
+            return [None] * len(words)
+        t, r = self.row_at[line]
+        cells = self.tables[t]["rows"][r]
+        spoken, starts, cols, pos = row_speech(cells), [], [], 0
+        for c, cell in enumerate(cells):
+            if cell:
+                starts.append(pos)
+                cols.append(c)
+                pos += len(cell) + 2
+        if not cols:
+            return [None] * len(words)
+        cur = self.row_cursor[1] if self.row_cursor[0] == line else 0   # a long row comes in several chunks
+        out = []
+        for _, w in words:
+            core = re.search(r"\w(?:.*\w)?", w)
+            k = spoken.find(core.group(), cur) if core else -1
+            if k >= 0:
+                cur = k + len(core.group())
+            out.append((t, r, cols[max(0, bisect.bisect_right(starts, k if k >= 0 else cur) - 1)]))
+        self.row_cursor = (line, cur)
+        return out
+
+    def add(self, audio, tokens, line=None):
+        import numpy as np
         off = self.total
         words, marks = timed_words(tokens, off)
-        self.segs.append(audio)
+        # 16-bit, not float32: a long page is held whole for back and skip, and this halves
+        # it (100 minutes of audio, about 290 MB) with no audible difference.
+        self.segs.append((np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16))
         self.offsets.append(off)
+        self.cells.extend(self._cells_of(words, line))
         self.words.extend(words)             # before word_starts: an index the UI finds always exists
         self.word_starts.extend(w[0] for w in words)
         self.marks.extend(marks)
@@ -303,7 +506,8 @@ class Speaker:
             cur.seek(step)
 
     def _synth(self, job):
-        """Yield (float32 audio at 24 kHz, Kokoro tokens with word timings), one per segment."""
+        """Yield (float32 audio at 24 kHz, Kokoro tokens with word timings, the index of the
+        text line it came from), one per segment."""
         import numpy as np
         pad = np.zeros(int(SR * 0.12), dtype=np.float32)
         pipe = self.pipeline(job.lang)
@@ -313,7 +517,8 @@ class Speaker:
             audio = result.audio
             if audio is None:
                 continue
-            yield np.concatenate([audio.detach().cpu().numpy().astype(np.float32), pad]), result.tokens
+            audio = np.concatenate([audio.detach().cpu().numpy().astype(np.float32), pad])
+            yield audio, result.tokens, getattr(result, "text_index", None)
 
     def _loop(self):
         while True:
@@ -335,11 +540,11 @@ class Speaker:
         import numpy as np
 
         def produce():
-            # The whole text is synthesized ahead (about 25x realtime, about 6 MB of audio a
+            # The whole text is synthesized ahead (about 25x realtime, about 3 MB of audio a
             # minute), so back and skip can land anywhere already rendered.
             try:
-                for audio, tokens in self._synth(job):
-                    job.add(audio, tokens)
+                for audio, tokens, line in self._synth(job):
+                    job.add(audio, tokens, line)
             except Exception as e:  # noqa: BLE001
                 job.error = f"{type(e).__name__}: {e}"
             finally:
@@ -373,7 +578,7 @@ class Speaker:
             pass
         log(f"output device: {sd.query_devices(kind='output')['name']}")
         step = SR // 20  # 50 ms slices so pause and stop land fast
-        stream = sd.OutputStream(samplerate=SR, channels=1, dtype="float32")
+        stream = sd.OutputStream(samplerate=SR, channels=1, dtype="int16")
         latency = float(stream.latency)
 
         def halt(drain=False):
@@ -479,13 +684,12 @@ class Popup:
         self.W, self.H = int(420 * s), int(84 * s)
         families = set(r.tk.call("font", "families"))
         if "Segoe UI Semibold" in families:
-            self.f_word = tkfont.Font(root=r, family="Segoe UI Semibold", size=26)
-            self.f_word_small = tkfont.Font(root=r, family="Segoe UI Semibold", size=17)
-            self.f_ui = tkfont.Font(root=r, family="Segoe UI", size=9)
+            self.font = lambda size, bold=False: tkfont.Font(
+                root=r, family="Segoe UI Semibold" if bold else "Segoe UI", size=size)
         else:  # off Windows: Tk maps Helvetica to the system sans
-            self.f_word = tkfont.Font(root=r, family="Helvetica", size=26, weight="bold")
-            self.f_word_small = tkfont.Font(root=r, family="Helvetica", size=17, weight="bold")
-            self.f_ui = tkfont.Font(root=r, family="Helvetica", size=9)
+            self.font = lambda size, bold=False: tkfont.Font(
+                root=r, family="Helvetica", size=size, weight="bold" if bold else "normal")
+        self.f_word, self.f_word_small, self.f_ui = self.font(26, True), self.font(17, True), self.font(9)
         if "Segoe MDL2 Assets" in families:
             self.f_icon = tkfont.Font(root=r, family="Segoe MDL2 Assets", size=11)
         else:  # its icons are private-use code points: use plain Unicode media symbols
@@ -509,7 +713,8 @@ class Popup:
         self.bar.pack(side="top", fill="x")
         row.pack(side="top", fill="x")
         self.row = row
-        for w in (self.word, self.bar, row, self.clock):
+        self.panel = TablePanel(self)
+        for w in (self.word, self.bar, row, self.clock, self.panel.c):
             w.bind("<ButtonPress-1>", self._press)
             w.bind("<B1-Motion>", self._drag)
             w.bind("<ButtonRelease-1>", self._release)
@@ -546,7 +751,8 @@ class Popup:
             if not self.warned:
                 log(f"popup error: {type(e).__name__}: {e}")
                 self.warned = True
-        self.root.after(30 if self.shown else 150, self._tick)
+        # 16 ms while the table panel is up, so its highlight glides; 30 ms is plenty for words.
+        self.root.after(16 if self.panel.shown else 30 if self.shown else 150, self._tick)
 
     def _update(self):
         job = self.sp.current
@@ -569,6 +775,7 @@ class Popup:
         if key != self.drawn:
             self._draw_word(text, job.paused, waiting=not job.words)
             self.drawn = key
+        self.panel.update(job, job.cells[i] if 0 <= i < len(job.cells) else None)
         total = job.total
         self.bar.coords(self.fill, 0, 0, int(self.bar.winfo_width() * (heard / total if total else 0)), 100)
         glyph = self.PLAY if job.paused else self.PAUSE
@@ -622,6 +829,7 @@ class Popup:
         self.shown = True
 
     def _hide(self):
+        self.panel.hide()
         self.root.withdraw()
         self.shown = False
 
@@ -649,6 +857,7 @@ class Popup:
         if moved or abs(dx) + abs(dy) > 4 * self.scale:
             self.grab = (x0, y0, wx, wy, widget, True)
             self.root.geometry(f"+{wx + dx}+{wy + dy}")
+            self.panel.place(wx + dx, wy + dy)
 
     def _release(self, e):
         grab, self.grab = self.grab, None
@@ -657,7 +866,7 @@ class Popup:
         if grab[5]:
             self.prefs["x"], self.prefs["y"] = self.root.winfo_x(), self.root.winfo_y()
             self._save_prefs()
-        elif grab[4] is self.word:
+        elif grab[4] in (self.word, self.panel.c):
             self.sp.toggle_pause()
 
     def _place(self):
@@ -673,10 +882,11 @@ class Popup:
 
     # ----- Windows -----
 
-    def _win32_style(self):
-        """No activation (clicks never steal keyboard focus), no taskbar button, round corners."""
+    def _win32_style(self, win=None, layered=False):
+        """No activation (clicks never steal keyboard focus), no taskbar button, round corners.
+        layered: also WS_EX_LAYERED, for a window that fades. Returns the HWND (None off Windows)."""
         if os.name != "nt":
-            return
+            return None
         import ctypes
         import ctypes.wintypes as wt
         u = ctypes.windll.user32
@@ -685,11 +895,11 @@ class Popup:
         u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
         u.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
         u.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
-        hwnd = u.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT: Tk's wrapper window
+        hwnd = u.GetAncestor((win or self.root).winfo_id(), 2)  # GA_ROOT: Tk's wrapper window
         if not hwnd:
-            return
+            return None
         ex = u.GetWindowLongPtrW(hwnd, -20)  # GWL_EXSTYLE
-        want = ex | 0x08000000 | 0x80        # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        want = ex | 0x08000000 | 0x80 | (0x80000 if layered else 0)  # NOACTIVATE | TOOLWINDOW | LAYERED
         if want != ex:
             u.SetWindowLongPtrW(hwnd, -20, want)
         try:
@@ -697,6 +907,25 @@ class Popup:
             ctypes.windll.dwmapi.DwmSetWindowAttribute(wt.HWND(hwnd), 33, ctypes.byref(pref), 4)
         except (AttributeError, OSError):
             pass
+        return hwnd
+
+    def _monitor_area(self, x, y):
+        """The work area (screen minus taskbar) of the monitor nearest x, y."""
+        if os.name == "nt":
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+            u = ctypes.windll.user32
+            u.MonitorFromPoint.restype = ctypes.c_void_p
+            u.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+            u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+            mon = u.MonitorFromPoint(wt.POINT(int(x), int(y)), 2)  # MONITOR_DEFAULTTONEAREST
+            if mon and u.GetMonitorInfoW(mon, ctypes.byref(mi)):
+                return mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom
+        return self._work_area()
 
     def _on_screen(self, x, y):
         if os.name != "nt":
@@ -729,6 +958,368 @@ class Popup:
             self.PREFS.write_text(json.dumps(self.prefs), encoding="utf-8")
         except OSError:
             pass
+
+
+def _mix(a, b, t):
+    """Color a moved toward color b by t (0 to 1); both '#rrggbb'."""
+    a, b = int(a[1:], 16), int(b[1:], 16)
+    return "#" + "".join(f"{round(((a >> s) & 255) * (1 - t) + ((b >> s) & 255) * t):02x}" for s in (16, 8, 0))
+
+
+def _rounded(x1, y1, x2, y2, r):
+    """A smoothed canvas polygon's points for a rectangle with round corners (doubled
+    points keep the straight edges straight)."""
+    r = max(0.0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    return (x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y1 + r,
+            x2, y2 - r, x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2, x1 + r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1)
+
+
+class TablePanel:
+    """The table being read, in its own small window just above the popup. Speech flattens
+    a table into comma lists and loses the columns; this puts the grid back for as long as
+    it is read. It is a still map, not a second thing to follow: the RSVP word stays the
+    focus, and a soft highlight glides to the cell the voice is in. It fades in on the
+    table's first word and out shortly after its last. Long tables scroll to keep the
+    current row in view; long cells wrap to two lines and then trail off."""
+
+    ROWS = 6                        # body rows in view before the table scrolls
+    LINGER = 0.9                    # seconds after the table's last word before it fades
+    FADE_IN, FADE_OUT = 0.16, 0.3   # seconds
+    GLIDE = 0.05                    # easing time constant of the highlight and the scroll, seconds
+    OPACITY = 0.97
+
+    def __init__(self, popup):
+        import tkinter as tk
+        P = Popup
+        self.p, self.s = popup, popup.scale
+        self.win = w = tk.Toplevel(popup.root)
+        w.withdraw()
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        w.configure(bg=P.BG, highlightthickness=1, highlightbackground=P.EDGE, highlightcolor=P.EDGE)
+        self.c = tk.Canvas(w, bg=P.BG, highlightthickness=0, width=1, height=1)
+        self.c.pack()
+        self.f_cell, self.f_head = popup.font(10), popup.font(9, True)
+        self.c_rest = _mix(P.FG, P.BG, 0.45)    # rows not being read
+        self.c_row = _mix(P.FG, P.BG, 0.22)     # the row being read
+        self.c_band = _mix(P.BG, P.FG, 0.05)    # its background
+        self.c_pill = _mix(P.BG, P.ACCENT, 0.22)  # the cell being read
+        self.shown, self.hwnd = False, None
+        self.key = self.at = self.geo = None
+        self.alpha = self.want = 0.0
+        self.last_in = self.t_prev = 0.0
+        self.size, self.head = (1, 1), 0
+        self.scroll = self.scroll_to = 0.0
+        self.hl = None                  # [band rect, pill rect] now, body coordinates
+        self.hl_to = None               # where they are gliding
+        self.mcache, self.made, self.texts = {}, set(), {}
+        self._prime()
+
+    # ----- per tick -----
+
+    def update(self, job, ref):
+        """ref: (table, row, column) of the word being heard, or None outside a table."""
+        now = time.monotonic()
+        dt, self.t_prev = min(0.1, now - self.t_prev), now
+        if ref is not None:
+            t, r, col = ref
+            if self.key != (id(job), t):
+                self._build(job.tables[t])
+                self.key = (id(job), t)
+            self.last_in, self.want = now, 1.0
+            if (r, col) != self.at:
+                self._focus(r, col)
+        elif now - self.last_in > self.LINGER:
+            self.want = 0.0
+        if self.want and not self.shown:
+            self._show()
+        if not self.shown:
+            return
+        self._glide(dt)
+        a = self.alpha
+        if self.want > a:
+            a = min(self.want, a + dt / self.FADE_IN)
+        elif self.want < a:
+            a = max(self.want, a - dt / self.FADE_OUT)
+        if a != self.alpha:
+            self.alpha = a
+            self._opacity(a * a * (3 - 2 * a) * self.OPACITY)   # smoothstep
+        if a == 0.0 and not self.want:
+            self.hide()
+        else:
+            self.place()
+
+    def hide(self):
+        if self.shown:
+            self.win.withdraw()
+        self.shown, self.alpha, self.want = False, 0.0, 0.0
+
+    def _prime(self):
+        """Map it once off-screen to give it its window styles and zero opacity, so even
+        the first fade-in starts from nothing instead of flashing in at full strength."""
+        self.win.geometry("+-32000+-32000")
+        self.win.deiconify()
+        self.win.update_idletasks()
+        self.hwnd = self.p._win32_style(self.win, layered=True)
+        self._opacity(0.0)
+        self.win.withdraw()
+
+    def _show(self):
+        self.alpha = 0.0
+        self._opacity(0.0)
+        self.geo = None
+        self.place()
+        self.win.deiconify()
+        self.hwnd = self.p._win32_style(self.win, layered=True)
+        self._opacity(0.0)
+        self.shown = True
+
+    def _opacity(self, a):
+        if self.hwnd:
+            import ctypes
+            import ctypes.wintypes as wt
+            f = ctypes.windll.user32.SetLayeredWindowAttributes
+            f.argtypes = [wt.HWND, wt.DWORD, ctypes.c_ubyte, wt.DWORD]
+            f(self.hwnd, 0, int(round(a * 255)), 2)  # LWA_ALPHA
+        elif os.name != "nt":
+            try:
+                self.win.attributes("-alpha", a)
+            except Exception:  # noqa: BLE001 -- no compositor: it just appears
+                pass
+
+    def place(self, rx=None, ry=None):
+        """Centered just above the popup, or below it when there is no room above."""
+        root = self.p.root
+        rx = root.winfo_x() if rx is None else rx
+        ry = root.winfo_y() if ry is None else ry
+        rw, rh = root.winfo_width(), root.winfo_height()
+        w, h = self.size
+        if (rx, ry, rw, rh, w, h) == self.geo:
+            return
+        self.geo = (rx, ry, rw, rh, w, h)
+        left, top, right, bottom = self.p._monitor_area(rx + rw // 2, ry + rh // 2)
+        x = max(left, min(rx + (rw - w) // 2, right - w))
+        gap = int(8 * self.s)
+        y = ry - gap - h if ry - gap - h >= top else ry + rh + gap
+        self.win.geometry(f"+{x}+{y}")
+
+    # ----- layout -----
+
+    def _m(self, font, text):
+        """The width of text: its characters' widths added up, each measured once. Tk's
+        own measure is a Tcl round trip per call, and wrapping a big table makes thousands."""
+        widths = self.mcache.setdefault(str(font), {})
+        w = 0
+        for ch in text:
+            x = widths.get(ch)
+            if x is None:
+                x = widths[ch] = font.measure(ch)
+            w += x
+        return w
+
+    def _wrap(self, text, font, width, lines=2):
+        """Greedy word wrap to at most `lines` lines; whatever does not fit trails off in an ellipsis."""
+        if self._m(font, text) <= width:
+            return [text]
+        out = []
+        for word in text.split():
+            if out and self._m(font, out[-1] + " " + word) <= width:
+                out[-1] += " " + word
+            else:
+                out.append(word)
+        if len(out) > lines:
+            out = out[:lines - 1] + [" ".join(out[lines - 1:])]
+        return [self._clip(s, font, width) for s in out] or [""]
+
+    def _clip(self, text, font, width):
+        if self._m(font, text) <= width:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._m(font, text[:mid].rstrip() + "…") <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo].rstrip() + "…"
+
+    @staticmethod
+    def _fit(want, room):
+        """Column widths: each its natural width, the widest trimmed to a common cap when
+        they do not all fit in `room`."""
+        if sum(want) <= room:
+            return list(want)
+        lo, hi = 0.0, max(want)
+        for _ in range(30):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if sum(min(w, mid) for w in want) <= room else (lo, mid)
+        return [min(w, lo) for w in want]
+
+    def _build(self, table):
+        """Lay the table out: column widths, every row's wrapped text and height. Canvas
+        items are made only for rows near the view (_ensure), so a 300-row table costs
+        about what a 20-row one does when it appears."""
+        P, c, s = Popup, self.c, self.s
+        c.delete("all")
+        rows = [list(r) for r in table["rows"]]
+        ncol = max(len(r) for r in rows)
+        rows = [r + [""] * (ncol - len(r)) for r in rows]
+        head = self.head = 1 if table.get("head") else 0
+        pad, gap, self.vpad = 14 * s, 18 * s, 4 * s
+
+        def font(r):
+            return self.f_head if r < head else self.f_cell
+        want = [max(28 * s, max(min(self._m(font(r), row[k]), 240 * s) for r, row in enumerate(rows)))
+                for k in range(ncol)]
+        left, _, right, _ = self.p._monitor_area(self.p.root.winfo_x(), self.p.root.winfo_y())
+        room = min(1000 * s, (right - left) * 0.8) - 2 * pad - gap * (ncol - 1)
+        widths = self._fit(want, max(room, 28 * s * ncol))
+        inner = sum(widths) + gap * (ncol - 1)
+        W = max(self.p.W, inner + 2 * pad)
+        stretch = (W - 2 * pad - gap * (ncol - 1)) / sum(widths)   # a narrow table fills the popup's width
+        widths = [w * stretch for w in widths]
+        xs = [pad + sum(widths[:k]) + gap * k for k in range(ncol)]
+        self.cols = list(zip(xs, widths))
+        line = {str(f): f.metrics("linespace") for f in (self.f_head, self.f_cell)}
+        self.texts = {}
+        for r, row in enumerate(rows):
+            self.texts[r] = [self._wrap(row[k], font(r), widths[k]) for k in range(ncol)]
+
+        def height(r):
+            return max(len(t) for t in self.texts[r]) * line[str(font(r))] + 2 * self.vpad
+
+        # Stacking, bottom to top: highlight, body rows, masks (clip the scrolled body), header.
+        self.band = c.create_polygon(0, 0, 0, 0, smooth=True, fill=self.c_band, outline="", state="hidden")
+        self.pill = c.create_polygon(0, 0, 0, 0, smooth=True, fill=self.c_pill, outline="", state="hidden")
+        top = 8 * s
+        self.body_top = body_top = top + (height(0) + 3 * s if head else 0)
+        self.row_y, y = {}, 0.0
+        for r in range(head, len(rows)):
+            self.row_y[r] = (y, y + height(r))
+            y = self.row_y[r][1]
+        self.body_h = y
+        self.tops = [self.row_y[r][0] for r in range(head, len(rows))]
+        self.bottoms = [self.row_y[r][1] for r in range(head, len(rows))]
+        self.view_h = min(y, self.ROWS * (line[str(self.f_cell)] + 2 * self.vpad))
+        H = body_top + self.view_h + 8 * s
+        self.top_mask = c.create_rectangle(0, 0, W, body_top, fill=P.BG, width=0, tags="mask")
+        # The bottom mask's top edge follows the scroll so a row is shown whole or not at all.
+        self.foot = c.create_rectangle(0, body_top + self.view_h, W, H + 2, fill=P.BG, width=0, tags="mask")
+        if head:
+            self._make(0, top, ("head",))
+            c.create_line(pad - 4 * s, body_top - 2 * s, W - pad + 4 * s, body_top - 2 * s,
+                          fill=P.TRACK, width=max(1, round(s)), tags="head")
+        self.thumb = None
+        if self.body_h > self.view_h + 1:   # a slim scroll position mark at the right edge
+            x = W - 3 * s
+            c.create_line(x, body_top, x, body_top + self.view_h, fill=P.TRACK, width=max(2, round(2 * s)))
+            self.thumb = c.create_line(x, 0, x, 0, fill=P.DIM, width=max(2, round(2 * s)))
+        c.configure(width=int(W), height=int(H))
+        self.size = (int(W) + 2, int(H) + 2)   # plus the 1 px border
+        self.scroll = self.scroll_to = 0.0
+        self.hl = self.hl_to = None
+        self.at, self.geo = None, None
+        self.made = set()
+        self._ensure(0.0, 2 * self.view_h)
+        self._edges()
+
+    def _make(self, r, y, tags):
+        f, fill = (self.f_head, Popup.DIM) if r < self.head else (self.f_cell, self.c_rest)
+        for k, (x, _) in enumerate(self.cols):
+            self.c.create_text(x, y + self.vpad, text="\n".join(self.texts[r][k]), anchor="nw", font=f,
+                               fill=fill, tags=tags + (f"r{r}", f"c{r}_{k}"))
+
+    def _ensure(self, a, b):
+        """Make the canvas items of the body rows that meet [a, b] (body coordinates)."""
+        for i in range(bisect.bisect_right(self.bottoms, a), bisect.bisect_left(self.tops, b)):
+            r = i + self.head
+            if r not in self.made:
+                self.made.add(r)
+                self._make(r, self.body_top + self.tops[i] - self.scroll, ("body",))
+                self.c.tag_lower(f"r{r}", self.top_mask)   # under the masks and the header
+
+    # ----- highlight and scroll -----
+
+    def _focus(self, r, col):
+        P, c, s = Popup, self.c, self.s
+        body = r >= self.head
+        stop = 0.0
+        if body:
+            # Keep the row about a third of the way down the view, the rows to come below
+            # it, and a whole row at the top (the scroll stops on a row's top edge).
+            top, bot = self.row_y[r]
+            ideal = max(0.0, min(top - (self.view_h - (bot - top)) * 0.35, self.body_h - self.view_h))
+            stop = self.tops[max(0, bisect.bisect_right(self.tops, ideal + 0.5) - 1)]
+            if bot - stop > self.view_h + 0.5:      # that would push this row out the bottom
+                stop = self.tops[bisect.bisect_left(self.tops, bot - self.view_h - 0.5)]
+        # Appearing, or a long jump (back or skip across many rows): cut, do not scroll a blur.
+        jump = self.alpha == 0.0 or abs(stop - self.scroll) > 2 * self.view_h
+        if jump:
+            self._move_body(stop)
+        self.scroll_to = stop
+        self._ensure(min(self.scroll, stop) - self.view_h, max(self.scroll, stop) + 2 * self.view_h)
+        if self.at is not None:
+            pr = self.at[0]
+            c.itemconfigure(f"r{pr}", fill=P.DIM if pr < self.head else self.c_rest)
+        c.itemconfigure(f"r{r}", fill=P.DIM if not body else self.c_row)
+        c.itemconfigure(f"c{r}_{col}", fill=P.FG)
+        self.at = (r, col)
+        if not body:                 # the header is read: brighten its cell, no highlight
+            c.itemconfigure(self.band, state="hidden")
+            c.itemconfigure(self.pill, state="hidden")
+            self.hl = self.hl_to = None
+            return
+        x, w = self.cols[col]
+        W = self.size[0] - 2
+        self.hl_to = [[5 * s, top, W - 5 * s, bot],
+                      [x - 7 * s, top + 1.5 * s, x + w + 7 * s, bot - 1.5 * s]]
+        if self.hl is None or jump:  # first highlight or a jump: appear in place, no glide
+            self.hl = [list(b) for b in self.hl_to]
+            c.itemconfigure(self.band, state="normal")
+            c.itemconfigure(self.pill, state="normal")
+            self._draw_hl()
+
+    def _glide(self, dt):
+        """One frame of easing: every moving edge covers the same share of its remaining way."""
+        k = 1 - math.exp(-dt / self.GLIDE)
+        moved = self.scroll != self.scroll_to
+        if moved:
+            d = self.scroll_to - self.scroll
+            self._move_body(self.scroll_to if abs(d) < 0.5 else self.scroll + d * k)
+        if self.hl is not None and self.hl_to is not None and self.hl != self.hl_to:
+            for now, to in zip(self.hl, self.hl_to):
+                for i in range(4):
+                    d = to[i] - now[i]
+                    now[i] = to[i] if abs(d) < 0.5 else now[i] + d * k
+            moved = True
+        if moved:
+            self._draw_hl()
+
+    def _move_body(self, y):
+        self.c.move("body", 0, -(y - self.scroll))
+        self.scroll = y
+        self._edges()
+
+    def _draw_hl(self):
+        if self.hl is None:
+            return
+        dy = self.body_top - self.scroll
+        (bx1, by1, bx2, by2), (px1, py1, px2, py2) = self.hl
+        s = self.s
+        self.c.coords(self.band, *_rounded(bx1, by1 + dy, bx2, by2 + dy, 6 * s))
+        self.c.coords(self.pill, *_rounded(px1, py1 + dy, px2, py2 + dy, 5 * s))
+
+    def _edges(self):
+        """After a scroll: hide the row cut by the bottom edge, move the position mark."""
+        W, H = self.size[0] - 2, self.size[1] - 2
+        k = bisect.bisect_right(self.bottoms, self.scroll + self.view_h + 0.5) - 1
+        cut = self.bottoms[k] - self.scroll if k >= 0 else self.view_h
+        self.c.coords(self.foot, 0, self.body_top + min(cut, self.view_h), W, H + 2)
+        if self.thumb is not None:
+            y1 = self.body_top + self.scroll / self.body_h * self.view_h
+            x = W - 3 * self.s
+            self.c.coords(self.thumb, x, y1, x, y1 + self.view_h / self.body_h * self.view_h)
 
 
 def log(msg):
@@ -770,7 +1361,7 @@ def handle(conn, speaker, state):
             return
         elif cmd == "say":
             job = Job(req["text"], req.get("voice", DEFAULT_VOICE), float(req.get("rate", 1.0)), req.get("out"),
-                      popup=req.get("popup", True))
+                      popup=req.get("popup", True), tables=req.get("tables") if TABLES else None)
             words = len(job.text.split())
             log(f"say {words} words, {job.voice}, rate {job.rate}" + (f", out {job.out}" if job.out else ""))
             speaker.submit(job)
@@ -970,7 +1561,8 @@ def main():
     ap.add_argument("-r", "--rate", type=float, default=RATE, help=f"speed multiplier (default {RATE:g}, SAY_RATE)")
     ap.add_argument("-w", "--wait", action="store_true", help="block until the audio finishes")
     ap.add_argument("-o", "--out", help="write a 24 kHz WAV here instead of playing")
-    ap.add_argument("--raw", action="store_true", help="skip the Markdown cleanup")
+    ap.add_argument("--raw", action="store_true", help="skip the Markdown and HTML cleanup: speak the text as is")
+    ap.add_argument("--print", action="store_true", help="print the text that would be spoken, do not speak")
     ap.add_argument("--cpu", action="store_true", help="start the server on the CPU instead of CUDA")
     ap.add_argument("-q", "--quiet", action="store_true", help="no status lines")
     ap.add_argument("--list-voices", action="store_true")
@@ -1026,9 +1618,15 @@ def main():
             print("say: server not running")
         return 0
 
-    text = read_input(args)
+    text, tables = read_input(args), []
     if not args.raw:
-        text = clean_markdown(text)
+        if looks_like_html(text, args.file or ""):
+            text = html_to_text(text)
+        text = clean_markdown(text, tables)
+    if args.print:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # dashes and quotes survive a pipe
+        print(text)
+        return 0
     if not text.strip():
         print("say: no text", file=sys.stderr)
         return 1
@@ -1039,7 +1637,7 @@ def main():
     ensure_server(args.cpu, args.quiet)
     out = str(Path(args.out).resolve()) if args.out else None
     reply = request({"cmd": "say", "text": text, "voice": args.voice, "rate": args.rate,
-                     "wait": args.wait, "out": out, "popup": not args.no_popup})
+                     "wait": args.wait, "out": out, "popup": not args.no_popup, "tables": tables})
     if not reply.get("ok"):
         print(f"say: {reply.get('error')}", file=sys.stderr)
         return 1

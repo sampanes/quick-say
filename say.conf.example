@@ -5,6 +5,7 @@
 # SAY_RATE=1.0          # default speed multiplier
 # SAY_IDLE_MIN=60       # the server exits after this many idle minutes (480 = a workday warm)
 # SAY_POPUP=1           # 0 = no control popup
+# SAY_TABLES=1          # 0 = no table panel above the popup while a table is read
 # SAY_PORT=47337        # where the server listens on 127.0.0.1
 
 # A long-lived local process that starts the voice server outside your terminal. Only
