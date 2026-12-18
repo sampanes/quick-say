@@ -60,8 +60,9 @@ While anything is spoken, a small always-on-top popup shows near the bottom of t
   focus letter (about a third into the word) is red and always sits under the notch, so
   the eye never moves. Punctuation rides on its word (`there,`).
 - **Buttons:** back a sentence (press again to keep going back), pause/resume, skip a
-  sentence (past the last one ends the reading), stop. `Aa` hides the word display and
-  leaves a slim control bar; the X hides the popup until the next reading, the voice keeps going.
+  sentence (past the last one ends the reading). The X stops the reading and closes the
+  popup at once; pause is the way to hold your place. `Aa` hides the word display and
+  leaves a slim control bar.
 - **Click the word to pause.** Pause cuts in within 50 ms and resumes at the start of the
   word that was cut off. Back and skip work while paused, and the word display follows.
 - **Drag anywhere that is not a button** to move it. The spot and the word display on/off

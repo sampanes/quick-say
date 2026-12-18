@@ -637,10 +637,10 @@ class Popup:
     not a button to move it. Position and the word display's on/off live in .run/popup.json."""
 
     BG, FG, DIM, HOVER, EDGE = "#18181c", "#ececf0", "#70707a", "#2d2d36", "#3a3a44"
-    PIVOT, ACCENT, STOP, TRACK = "#ff5f56", "#4ea1ff", "#ff6b6b", "#2a2a31"
+    PIVOT, ACCENT, TRACK = "#ff5f56", "#4ea1ff", "#2a2a31"
     PREFS = RUN / "popup.json"
     LINGER = 1.5  # seconds the popup stays after a reading ends, so back-to-back reads do not flicker
-    PLAY, PAUSE, BACK, SKIP, STOPSQ, CLOSE = "", "", "", "", "", ""  # Segoe MDL2 Assets
+    PLAY, PAUSE, BACK, SKIP, CLOSE = "", "", "", "", ""  # Segoe MDL2 Assets
 
     def __init__(self, speaker):
         self.sp = speaker
@@ -693,7 +693,7 @@ class Popup:
         if "Segoe MDL2 Assets" in families:
             self.f_icon = tkfont.Font(root=r, family="Segoe MDL2 Assets", size=11)
         else:  # its icons are private-use code points: use plain Unicode media symbols
-            self.PLAY, self.PAUSE, self.BACK, self.SKIP, self.STOPSQ, self.CLOSE = "▶", "⏸", "⏮", "⏭", "⏹", "✕"
+            self.PLAY, self.PAUSE, self.BACK, self.SKIP, self.CLOSE = "▶", "⏸", "⏮", "⏭", "✕"
             self.f_icon = tkfont.Font(root=r, size=12)
 
         self.word = tk.Canvas(r, width=self.W, height=self.H, bg=self.BG, highlightthickness=0)
@@ -703,8 +703,7 @@ class Popup:
         self.b_back = self._button(row, self.BACK, lambda: self.sp.seek(-1), "Back a sentence")
         self.b_pause = self._button(row, self.PAUSE, self.sp.toggle_pause, "Pause / resume (or click the word)")
         self.b_skip = self._button(row, self.SKIP, lambda: self.sp.seek(+1), "Skip a sentence")
-        self.b_stop = self._button(row, self.STOPSQ, self.sp.stop, "Stop reading", fg=self.STOP)
-        self._button(row, self.CLOSE, self._dismiss, "Hide until the next reading", side="right")
+        self._button(row, self.CLOSE, self._dismiss, "Stop and close", side="right")
         self._button(row, "Aa", self._toggle_words, "Word display on / off", side="right", font=self.f_ui)
         self.clock = tk.Label(row, text="", font=self.f_ui, fg=self.DIM, bg=self.BG, anchor="w", padx=int(8 * s))
         self.clock.pack(side="left", fill="x", expand=True)
@@ -834,7 +833,10 @@ class Popup:
         self.shown = False
 
     def _dismiss(self):
-        self.dismissed = self.sp.current
+        """The X: silence and close at once. Closing the only control surface while the voice
+        keeps going leaves nothing to press, so the X never does that."""
+        self.dismissed = self.sp.current  # the job lives a few ms after stop: do not re-show for it
+        self.sp.stop()
         self._hide()
 
     def _toggle_words(self):
